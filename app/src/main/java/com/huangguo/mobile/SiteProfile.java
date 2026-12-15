@@ -7,7 +7,11 @@ import org.jsoup.Jsoup;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.regex.Pattern;
 
 /** Immutable rules for one screen/playback session; callers keep the same request interface. */
@@ -15,16 +19,24 @@ final class SiteProfile {
     private final JSONObject rules;
     final String origin;
     final String fingerprint;
+    final String coverFingerprint;
+    private final List<String> defaultOrigins;
 
     SiteProfile(Context context, JSONObject overrides) throws Exception {
         JSONObject defaults = new JSONObject(new String(HotUpdateManager.read(
                 context.getAssets().open("site-default.json"), 128 * 1024), StandardCharsets.UTF_8));
         rules = merge(defaults, overrides == null ? new JSONObject() : overrides);
-        origin = rules.getString("origin").replaceAll("/+$", "");
-        URI uri = new URI(origin);
-        if (!"https".equals(uri.getScheme()) || uri.getHost() == null || uri.getUserInfo() != null
-                || uri.getQuery() != null || uri.getFragment() != null || !uri.getPath().isEmpty())
-            throw new IllegalArgumentException("站点必须是 HTTPS 域名");
+        origin = validatedOrigin(rules.getString("origin"));
+        LinkedHashSet<String> declaredDefaults = new LinkedHashSet<>();
+        JSONArray configuredDefaults = rules.optJSONArray("defaultOrigins");
+        if (configuredDefaults != null) {
+            for (int i = 0; i < configuredDefaults.length(); i++) {
+                String value = configuredDefaults.optString(i).trim();
+                if (!value.isEmpty()) declaredDefaults.add(validatedOrigin(value));
+            }
+        }
+        if (declaredDefaults.isEmpty()) declaredDefaults.add(origin);
+        defaultOrigins = Collections.unmodifiableList(new ArrayList<>(declaredDefaults));
         for (Iterator<String> keys = object("routes").keys(); keys.hasNext();) {
             String path = object("routes").getString(keys.next());
             if (!path.startsWith("/") || path.startsWith("//") || path.contains(".."))
@@ -51,6 +63,44 @@ final class SiteProfile {
                 && keyBytes("key").length != 32 || keyBytes("iv").length != 16))
             throw new IllegalArgumentException("无效封面密钥或 IV");
         fingerprint = hex(MessageDigest.getInstance("SHA-256").digest(rules.toString().getBytes(StandardCharsets.UTF_8)));
+        JSONObject cover = object("cover");
+        JSONObject coverCacheRules = new JSONObject();
+        for (String name : new String[]{"mode", "transformation", "key", "keyEncoding", "iv", "headerRepair", "bytePatches"}) {
+            if (cover.has(name)) coverCacheRules.put(name, cover.opt(name));
+        }
+        coverFingerprint = hex(MessageDigest.getInstance("SHA-256").digest(
+                coverCacheRules.toString().getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private SiteProfile(JSONObject rules, String origin, String fingerprint, String coverFingerprint,
+                        List<String> defaultOrigins) {
+        this.rules = rules;
+        this.origin = origin;
+        this.fingerprint = fingerprint;
+        this.coverFingerprint = coverFingerprint;
+        this.defaultOrigins = defaultOrigins;
+    }
+
+    List<String> defaultOrigins() { return defaultOrigins; }
+
+    /** Reuses already-validated selectors/patterns while binding a failover origin. */
+    SiteProfile withOrigin(String candidate) throws Exception {
+        String bound = validatedOrigin(candidate);
+        if (bound.equals(origin)) return this;
+        JSONObject patched = new JSONObject(rules.toString());
+        patched.put("origin", bound);
+        String boundFingerprint = hex(MessageDigest.getInstance("SHA-256")
+                .digest(patched.toString().getBytes(StandardCharsets.UTF_8)));
+        return new SiteProfile(patched, bound, boundFingerprint, coverFingerprint, defaultOrigins);
+    }
+
+    private static String validatedOrigin(String value) throws Exception {
+        String origin = value == null ? "" : value.replaceAll("/+$", "");
+        URI uri = new URI(origin);
+        if (!"https".equals(uri.getScheme()) || uri.getHost() == null || uri.getUserInfo() != null
+                || uri.getQuery() != null || uri.getFragment() != null || !uri.getPath().isEmpty())
+            throw new IllegalArgumentException("站点必须是 HTTPS 域名");
+        return origin;
     }
 
     private static JSONObject merge(JSONObject base, JSONObject patch) throws Exception {

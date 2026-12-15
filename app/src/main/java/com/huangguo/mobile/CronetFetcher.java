@@ -50,8 +50,8 @@ final class CronetFetcher {
     }
 
     private final CronetEngine engine;
-    /** Cronet guarantees callbacks of one request are never concurrent, so a small pool is safe. */
-    private final ExecutorService callbacks = Executors.newFixedThreadPool(2, task -> {
+    /** Cover, content and background quality probes share this engine. */
+    private final ExecutorService callbacks = Executors.newFixedThreadPool(32, task -> {
         Thread thread = new Thread(task, "cronet-callbacks");
         thread.setDaemon(true);
         return thread;
@@ -132,10 +132,19 @@ final class CronetFetcher {
         }
         UrlRequest request = builder.build();
         request.start();
-        if (!done.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+        try {
+            if (done.await(timeoutMs, TimeUnit.MILLISECONDS)) return finish(failure, result);
             request.cancel();
             throw new IOException("Chromium 通道请求超时");
+        } catch (InterruptedException interrupted) {
+            request.cancel();
+            Thread.currentThread().interrupt();
+            throw interrupted;
         }
+    }
+
+    private static Response finish(AtomicReference<Exception> failure,
+                                   AtomicReference<Response> result) throws Exception {
         if (failure.get() != null) throw failure.get();
         Response response = result.get();
         if (response == null) throw new IOException("Chromium 通道无响应");

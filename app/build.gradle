@@ -10,8 +10,8 @@ android {
         applicationId 'com.huangguo.mobile'
         minSdk 26
         targetSdk 36
-        versionCode 90
-        versionName '0.11.3'
+        versionCode 91
+        versionName '0.15.0'
         testInstrumentationRunner 'com.huangguo.mobile.PlaybackTestRunner'
     }
 

@@ -81,12 +81,14 @@ public final class PlayerActivity extends Activity {
     private EpisodeLoadControl standbyLoadControl;
     private String standbyKey;
     private String standbySource;
+    private String standbyOrigin;
     private String failedStandbyKey;
     private boolean standbyFirstFrame;
     private PlayerView activeView;
     private PlayerView standbyView;
     private final Map<String, Bitmap> posterCache = new HashMap<>();
     private SiteRepository repository;
+    private String playbackOrigin = "";
     private AppStore store;
     private ExoPlayer player;
     /** Per-episode CDN auth headers returned with the signed manifest. */
@@ -269,11 +271,17 @@ public final class PlayerActivity extends Activity {
 
     /** Referer the CDN expects for manifest/segment requests; empty if unknown. */
     private String playbackReferer() {
+        if (!playbackOrigin.isEmpty()) return playbackOrigin;
         try {
             return repository == null ? "" : repository.origin();
         } catch (Exception error) {
             return "";
         }
+    }
+
+    private String originOf(JSONObject ready) {
+        String origin = ready == null ? "" : ready.optString("origin", "");
+        return origin.startsWith("https://") ? origin : playbackReferer();
     }
 
     /**
@@ -303,9 +311,18 @@ public final class PlayerActivity extends Activity {
         return false;
     }
 
-    private ExoPlayer createEpisodePlayer(boolean standby) {        EpisodeLoadControl control = new EpisodeLoadControl(standby);
+    private ExoPlayer createEpisodePlayer(boolean standby) {
+        EpisodeLoadControl control = new EpisodeLoadControl(standby);
+        return createEpisodePlayer(standby, playbackReferer(), control);
+    }
+
+    private ExoPlayer createEpisodePlayer(boolean standby, String referer) {
+        return createEpisodePlayer(standby, referer, new EpisodeLoadControl(standby));
+    }
+
+    private ExoPlayer createEpisodePlayer(boolean standby, String referer, EpisodeLoadControl control) {
         ExoPlayer engine = new ExoPlayer.Builder(this).setLoadControl(control)
-                .setMediaSourceFactory(VideoPlaybackCache.sources(this, playbackReferer(), cdnHeaders)).build();
+                .setMediaSourceFactory(VideoPlaybackCache.sources(this, referer, cdnHeaders)).build();
         if (standby) standbyLoadControl = control;
         engine.addListener(new Player.Listener() {
             @Override public void onPlaybackStateChanged(int state) {
@@ -919,7 +936,7 @@ public final class PlayerActivity extends Activity {
         }
         worker.execute(() -> {
             try {
-                String data = repository.coverUrl(url, true);
+                String data = repository.coverUrl(url, true, 720, "detail", item.optString("id"));
                 byte[] bytes = Base64.decode(data.substring(data.indexOf(',') + 1), Base64.DEFAULT);
                 Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
                 if (bitmap == null) return;
@@ -996,11 +1013,13 @@ public final class PlayerActivity extends Activity {
             standbyView = oldView;
             player = standbyPlayer;
             currentSource = standbySource;
+            if (standbyOrigin != null && !standbyOrigin.isEmpty()) playbackOrigin = standbyOrigin;
             activeFirstFrame = standbyFirstFrame;
             standbyLoadControl.promote();
             standbyPlayer = null;
             standbyKey = null;
             standbySource = null;
+            standbyOrigin = null;
             standbyFirstFrame = false;
             cancelPrefetch();
             old.release();
@@ -1030,6 +1049,7 @@ public final class PlayerActivity extends Activity {
                 runOnUiThread(() -> {
                     if (token != loadToken || destroyed || isFinishing()) return;
                     currentSource = ready.optString("source");
+                    playbackOrigin = originOf(ready);
                     cdnHeaders = cdnHeadersFor(ready);
                     MainActivity.noteDiagnostic(this, "play id=" + id + " ep=" + episode
                             + " cdn=" + (cdnHeaders.isEmpty() ? "none" : cdnHeaders.toString()));
@@ -1089,14 +1109,15 @@ public final class PlayerActivity extends Activity {
                             && (player.getDuration() <= 0 || buffered < player.getDuration())) return;
                     standbyKey = key;
                     standbySource = ready.optString("source");
+                    standbyOrigin = originOf(ready);
                     standbyFirstFrame = false;
-                    standbyPlayer = createEpisodePlayer(true);
+                    standbyPlayer = createEpisodePlayer(true, standbyOrigin);
                     java.util.Map<String, String> nextHeaders = cdnHeadersFor(ready);
                     standbyPlayer.setVolume(0f);
                     standbyPlayer.setPlayWhenReady(false);
                     standbyView.setAlpha(0f);
                     standbyView.setPlayer(standbyPlayer);
-                    standbyPlayer.setMediaSource(VideoPlaybackCache.sources(this, playbackReferer(), nextHeaders)
+                    standbyPlayer.setMediaSource(VideoPlaybackCache.sources(this, standbyOrigin, nextHeaders)
                                     .createMediaSource(new MediaItem.Builder().setUri(standbySource).setMediaId(key)
                                             .setMimeType(MimeTypes.APPLICATION_M3U8).build()),
                             resumePosition(id, next.episode));
@@ -1123,6 +1144,7 @@ public final class PlayerActivity extends Activity {
         standbyLoadControl = null;
         standbyKey = null;
         standbySource = null;
+        standbyOrigin = null;
         standbyFirstFrame = false;
     }
 

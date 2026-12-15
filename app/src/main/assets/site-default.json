@@ -1,5 +1,9 @@
 {
-  "origin": "https://e9c414.qtmoqpwp.cc",
+  "origin": "https://d2f1636icqru0f.cloudfront.net/",
+  "defaultOrigins": [
+    "https://d2f1636icqru0f.cloudfront.net/",
+    "https://d2prlw64zv3q3a.cloudfront.net/"
+  ],
   "headers": {
     "User-Agent": "Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36",
     "Referer": "{origin}/"
@@ -21,6 +25,9 @@
     "topic": "/topics/{slug}/",
     "topicPage": "/topics/{slug}/{page}/",
     "ranks": "/ranks/{kind}/",
+    "original": "/original/",
+    "originalPage": "/original/{page}/",
+    "coverProtocol": "/static/web/js/plugins/crypto-image-protocol.js",
     "search": "/search/?keyword={query}",
     "tagSitemap": "/sitemap/tag/1.xml"
   },
@@ -44,6 +51,7 @@
     "hero": "[data-hero-slides]",
     "sections": "main section.hg-section",
     "sectionTitle": "h2",
+    "sectionMore": ".hg-section-header a[href], a.hg-see-more[href]",
     "tagTitle": "h1",
     "content": "#videoInitialData",
     "detailScore": ".hg-play__scorenum, .hg-web-play__scorenum",
@@ -57,14 +65,17 @@
     "rankCards": ".hg-rank-item[data-track-id]",
     "rankTitle": ".hg-rank-item__title",
     "rankEpisode": ".hg-rank-item__ep",
-    "rankScore": ".hg-rank-item__score"
+    "rankScore": ".hg-rank-item__score",
+    "channelTabs": ".hg-channel-tabs a[href]",
+    "panelTotal": "[data-panel-total]"
   },
   "attributes": {
     "id": "data-track-id",
     "title": "data-track-title",
     "type": "data-track-type-id",
     "cover": "data-src",
-    "coverFallback": "src"
+    "coverFallback": "src",
+    "panelTotal": "data-panel-total"
   },
   "categories": [
     "ai-duanju",
@@ -81,7 +92,8 @@
   "sectionNames": {
     "recommend": "精选推荐",
     "newest": "最近上新",
-    "hot": "热播短剧"
+    "hot": "热播短剧",
+    "original": "黄果原创"
   },
   "fields": {
     "content": {
@@ -137,13 +149,13 @@
   "cover": {
     "allowedHosts": [],
     "hostRewrites": {},
-    "mode": "aes-cbc",
+    "mode": "auto",
     "transformation": "AES/CBC/NoPadding",
     "key": "f5d965df75336270",
-    "iv": "97b60374abc2fbe1",
+    "iv": "97b60394abc2fbe1",
     "keyEncoding": "text",
     "checkExtension": true,
-    "headerRepair": "legacy-xor",
+    "headerRepair": "none",
     "bytePatches": []
   }
 }

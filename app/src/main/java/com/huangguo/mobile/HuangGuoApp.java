@@ -7,6 +7,7 @@ import com.parse.Parse;
 public final class HuangGuoApp extends Application {
     @Override public void onCreate() {
         super.onCreate();
+        CoverDiskCache.scheduleStartupTrim(new java.io.File(getCacheDir(), "covers-v2"));
         Parse.initialize(new Parse.Configuration.Builder(this)
                 .applicationId(getString(R.string.back4app_app_id))
                 .clientKey(getString(R.string.back4app_client_key))

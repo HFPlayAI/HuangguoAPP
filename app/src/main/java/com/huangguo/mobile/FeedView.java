@@ -33,6 +33,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -70,12 +72,14 @@ final class FeedView extends FrameLayout {
     private static final int FLING_VELOCITY = 900;
     private static final float DRAG_RATIO = 0.22f;
     private static final int PREFETCH_AHEAD = 3;
-    private static final long TICK_MS = 250;
+    private static final long TICK_MS = 500;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newFixedThreadPool(3);
     private final Map<String, JSONObject> detailCache = new HashMap<>();
     private final Map<String, JSONObject> readyCache = new HashMap<>();
+    private final ConcurrentHashMap<String, CompletableFuture<JSONObject>> detailRequests = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CompletableFuture<JSONObject>> readyRequests = new ConcurrentHashMap<>();
 
     private ExoPlayer player;
     private ExoPlayer standbyNext;
@@ -330,19 +334,26 @@ final class FeedView extends FrameLayout {
         }
         poolSig = signature(items);
         index = startIndex >= 0 ? Math.min(startIndex, items.length() - 1) : resolveStartIndex(items);
-        prefetchDetails();
         loadEpisode(1);
+        prefetchDetails();
     }
 
     void pausePlayback() {
         paused = true;
+        main.removeCallbacks(tick);
         savePosition();
+        releaseStandby();
         if (player != null) player.setPlayWhenReady(false);
     }
 
     void resumePlayback() {
         paused = false;
-        if (player != null && !destroyed) player.setPlayWhenReady(true);
+        if (player != null && !destroyed) {
+            player.setPlayWhenReady(true);
+            if (player.getPlaybackState() == Player.STATE_READY) prepareStandby();
+            main.removeCallbacks(tick);
+            main.post(tick);
+        }
     }
 
     void dispose() {
@@ -353,6 +364,8 @@ final class FeedView extends FrameLayout {
         main.removeCallbacks(tick);
         releaseStandby();
         if (player != null) { player.release(); player = null; }
+        detailRequests.clear();
+        readyRequests.clear();
         worker.shutdownNow();
     }
 
@@ -445,7 +458,7 @@ final class FeedView extends FrameLayout {
 
     private final Runnable tick = new Runnable() {
         @Override public void run() {
-            if (destroyed) return;
+            if (destroyed || paused) return;
             if (!dragging && player != null) {
                 long duration = player.getDuration();
                 long position = player.getCurrentPosition();
@@ -748,12 +761,17 @@ final class FeedView extends FrameLayout {
         return headers;
     }
 
+    private String originOf(JSONObject ready) {
+        String origin = ready == null ? "" : ready.optString("origin", "");
+        return origin.startsWith("https://") ? origin : referer();
+    }
+
     private void attach(ExoPlayer engine, String id, int number, JSONObject ready) {
         String source = ready.optString("source");
         if (source.isEmpty()) throw new IllegalStateException("没有播放地址");
         engine.stop();
         engine.clearMediaItems();
-        engine.setMediaSource(VideoPlaybackCache.sources(getContext(), referer(), headersOf(ready))
+        engine.setMediaSource(VideoPlaybackCache.sources(getContext(), originOf(ready), headersOf(ready))
                         .createMediaSource(new MediaItem.Builder()
                                 .setUri(source)
                                 .setMediaId(id + "#" + number)
@@ -839,7 +857,7 @@ final class FeedView extends FrameLayout {
     }
 
     private void prepareStandby() {
-        if (destroyed) return;
+        if (destroyed || paused) return;
         JSONObject item = currentItem();
         if (item == null) return;
         String id = item.optString("id");
@@ -856,7 +874,7 @@ final class FeedView extends FrameLayout {
 
     private void warm(String currentKey, final String id, final int number, final boolean forNext) {
         final String key = id + "#" + number;
-        if (key.equals(currentKey)) return;
+        if (destroyed || paused || key.equals(currentKey)) return;
         worker.submit(() -> {
             try {
                 JSONArray eps = episodesFor(id);
@@ -867,7 +885,7 @@ final class FeedView extends FrameLayout {
                 }
                 JSONObject ready = readyFor(id, number, pageUrl);
                 main.post(() -> {
-                    if (destroyed) return;
+                    if (destroyed || paused) return;
                     if (forNext) { releaseNext(); } else { releaseSwipe(); }
                     EpisodeLoadControl control = new EpisodeLoadControl(true);
                     ExoPlayer engine = createPlayer(control);
@@ -933,9 +951,20 @@ final class FeedView extends FrameLayout {
             JSONObject cached = readyCache.get(key);
             if (cached != null) return cached;
         }
-        JSONObject ready = repository.episode(id, number, pageUrl);
-        synchronized (readyCache) { readyCache.put(key, ready); }
-        return ready;
+        CompletableFuture<JSONObject> created = new CompletableFuture<>();
+        CompletableFuture<JSONObject> existing = readyRequests.putIfAbsent(key, created);
+        if (existing != null) return existing.get();
+        try {
+            JSONObject ready = repository.episode(id, number, pageUrl);
+            synchronized (readyCache) { readyCache.put(key, ready); }
+            created.complete(ready);
+            return ready;
+        } catch (Exception error) {
+            created.completeExceptionally(error);
+            throw error;
+        } finally {
+            readyRequests.remove(key, created);
+        }
     }
 
     private JSONArray episodesFor(String id) throws Exception {
@@ -946,12 +975,32 @@ final class FeedView extends FrameLayout {
                 if (eps != null && eps.length() > 0) return eps;
             }
         }
-        JSONObject detail = repository.detail(id);
-        FeedStats.saveTags(getContext(), id, detail.optJSONArray("tags"));
+        JSONObject detail = detailFor(id);
         JSONArray eps = detail.optJSONArray("episodes");
         if (eps == null) eps = new JSONArray();
-        synchronized (detailCache) { detailCache.put(id, detail); }
         return eps;
+    }
+
+    private JSONObject detailFor(String id) throws Exception {
+        synchronized (detailCache) {
+            JSONObject cached = detailCache.get(id);
+            if (cached != null) return cached;
+        }
+        CompletableFuture<JSONObject> created = new CompletableFuture<>();
+        CompletableFuture<JSONObject> existing = detailRequests.putIfAbsent(id, created);
+        if (existing != null) return existing.get();
+        try {
+            JSONObject detail = repository.detail(id);
+            FeedStats.saveTags(getContext(), id, detail.optJSONArray("tags"));
+            synchronized (detailCache) { detailCache.put(id, detail); }
+            created.complete(detail);
+            return detail;
+        } catch (Exception error) {
+            created.completeExceptionally(error);
+            throw error;
+        } finally {
+            detailRequests.remove(id, created);
+        }
     }
 
     private int countEpisodes(String id) {
@@ -964,16 +1013,16 @@ final class FeedView extends FrameLayout {
     }
 
     private void prefetchDetails() {
-        for (int offset = 0; offset <= PREFETCH_AHEAD; offset++) {
+        for (int offset = 1; offset <= PREFETCH_AHEAD; offset++) {
             JSONObject next = items.optJSONObject(index + offset);
             if (next == null) break;
             final String id = next.optString("id");
             if (id.isEmpty()) continue;
             synchronized (detailCache) { if (detailCache.containsKey(id)) continue; }
+            if (detailRequests.containsKey(id)) continue;
             worker.submit(() -> {
                 try {
-                    JSONObject detail = repository.detail(id);
-                    synchronized (detailCache) { detailCache.put(id, detail); }
+                    detailFor(id);
                 } catch (Exception ignored) { }
             });
         }

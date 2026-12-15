@@ -78,24 +78,14 @@ final class HotUpdateManager {
     private JSONObject metadata(long revision) throws Exception {
         return verifyEnvelope(read(new FileInputStream(new File(directory(revision), "envelope.json")), 256 * 1024));
     }
-    /** Origin precedence: a working auto-discovered address (publish page,
-     *  freshest) > a manually saved address > the APK's built-in site rules.
-     *  Rationale: the site rotates its fronts every few days, so a stale
-     *  manually-saved host must not pin the session — the auto-discovered
-     *  origin (re-probed on each sweep) is the freshest and wins. A staged
-     *  hot-update's site.json must NOT shadow the origin: hot updates are
-     *  disabled, and a stale revision pinning an old origin would (a) serve
-     *  dead hosts and (b) make the auto-origin never equal the session
-     *  origin — recreate()-ing the activity forever. */
+    /** Origin precedence: a manually saved address > the APK's built-in
+     *  CloudFront defaults. Discovered addresses remain in SiteRuntime's
+     *  failover chain and are used only after both built-in sites fail. */
     private volatile String builtinOrigin;
     private SiteProfile profile(JSONObject overrides) throws Exception {
-        String auto = SiteDiscovery.autoOrigin(context);
         String custom = customOrigin();
-        String origin = !auto.isEmpty() ? auto : custom;
-        if (origin.isEmpty()) {
-            if (builtinOrigin == null) builtinOrigin = new SiteProfile(context, null).origin;
-            origin = builtinOrigin;
-        }
+        if (builtinOrigin == null) builtinOrigin = new SiteProfile(context, null).origin;
+        String origin = !custom.isEmpty() ? custom : builtinOrigin;
         JSONObject patched = overrides == null ? new JSONObject() : new JSONObject(overrides.toString());
         patched.put("origin", origin);
         try { return new SiteProfile(context, patched); }
@@ -397,7 +387,10 @@ final class HotUpdateManager {
             headers.put("X-Content-Type-Options", "nosniff");
             if ("text/html".equals(mime)) headers.put("Content-Security-Policy",
                     "default-src 'self' data:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-                            + "img-src 'self' data: https:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'");
+                            + "img-src 'self' data: blob: https:; "
+                            + "connect-src 'self' https://*.hfdqcn.cn https://hfdqcn.cn "
+                            + "https://*.aluxvl.cn https://*.huangguoai.com https://huangguoai.com; "
+                            + "frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'");
             return new WebResourceResponse(mime, mime.startsWith("image/") ? null : "UTF-8", 200, "OK", headers, input);
         } catch (Exception error) {
             return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", Collections.emptyMap(), new ByteArrayInputStream(new byte[0]));

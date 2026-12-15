@@ -49,8 +49,8 @@ public final class MainActivity extends Activity {
     private static final int AVATAR_PICKER = 7101;
     private static long lastRecreateAt;
     private final ExecutorService requests = Executors.newFixedThreadPool(6);
-    /** 封面单独一条队列：一屏十几张图会把页面请求挤在队尾，表现为"点 tab 半天不动"。 */
-    private final ExecutorService coverTasks = Executors.newFixedThreadPool(2);
+    /** 封面单独一条队列；HTTP/2 多路复用配合高并发，避免同 CDN 封面被拆成多轮串行。 */
+    private final ExecutorService coverTasks = Executors.newFixedThreadPool(24);
     private WebView webView;
     private FrameLayout root;
     /** 推荐流是内嵌层，贴在 WebView 之上、dock 之上留出空档，所以 dock 始终可见。 */
@@ -62,6 +62,7 @@ public final class MainActivity extends Activity {
     private UpdateManager updates;
     private HotUpdateManager hotUpdates;
     private HotUpdateManager.Session hotSession;
+    private SiteRuntime siteRuntime;
     private boolean migratingOrigin;
     private boolean resourceReady;
     private final Handler hotHandler = new Handler(Looper.getMainLooper());
@@ -90,14 +91,17 @@ public final class MainActivity extends Activity {
         });
         hotUpdates = HotUpdateManager.get(this);
         hotSession = hotUpdates.beginSession();
+        siteRuntime = SiteRuntime.get(this);
+        siteRuntime.bindRules(hotSession.site);
         noteDiagnostic(this, "start: session=" + hotSession.site.origin
                 + " custom=" + hotUpdates.customOrigin()
                 + " auto=" + SiteDiscovery.autoOrigin(this));
-        repository = new SiteRepository(this, hotSession.site);
+        repository = new SiteRepository(this, siteRuntime);
         store = new AppStore(this);
         android.content.SharedPreferences hotPrefs = getSharedPreferences("hot-updates", MODE_PRIVATE);
         String previousRules = hotPrefs.getString("siteFingerprint", "");
         if (!previousRules.isEmpty() && !previousRules.equals(hotSession.site.fingerprint)) store.clearCache();
+        requests.execute(store::migrateLegacyCache);
         hotPrefs.edit().putString("siteFingerprint", hotSession.site.fingerprint).apply();
         migratingOrigin = !hotPrefs.getBoolean("originMigrated", false);
         account = new AccountService(this, store);
@@ -173,6 +177,7 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 publishWindowInsets();
+                if (HotUpdateManager.trusted(Uri.parse(url))) scheduleStartupQualityScan();
             }
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 return !HotUpdateManager.trusted(request.getUrl());
@@ -213,8 +218,6 @@ public final class MainActivity extends Activity {
         });
         webView.addJavascriptInterface(new Bridge(), "AndroidHost");
         webView.loadUrl(migratingOrigin ? "file:///android_asset/app.html" : HotUpdateManager.UI_URL);
-        // Quietly refresh the automatic site origin (publish page → probe → fastest).
-        SiteDiscovery.startIfStale(getApplicationContext(), this::handleAutoSiteUpdate);
     }
 
     /** Guards against recreate() loops: one reload per distinct auto-origin, ever.
@@ -229,19 +232,52 @@ public final class MainActivity extends Activity {
      *  reload at that moment is invisible. */
     private boolean uiResumed;
     private String pendingAutoOrigin;
+    private JSONObject pendingAutoStatus;
 
     /** Throttles content-error → discovery sweeps to one per 3 minutes. */
     private static volatile long lastDiscoveryTriggerMs = 0L;
     private static final long DISCOVERY_RETRY_MIN_MS = 3 * 60_000L;
 
-    private void maybeTriggerDiscoveryOnError(Exception error) {
+    /** Starts after first paint so the default CloudFront sites serve the
+     *  initial screen without waiting for a full publish-source sweep. */
+    private void scheduleStartupQualityScan() {
+        hotHandler.postDelayed(() -> {
+            if (isDestroyed() || isFinishing()) return;
+            SiteDiscovery.startQualityScan(getApplicationContext(), this::handleAutoSiteUpdate);
+        }, 2_500L);
+    }
+
+    private void maybeTriggerDiscoveryOnError(String action, Exception error) {
+        if (isDestroyed() || isFinishing()) return;
         long now = SystemClock.elapsedRealtime();
         if (now - lastDiscoveryTriggerMs < DISCOVERY_RETRY_MIN_MS) return;
         lastDiscoveryTriggerMs = now;
         // Note for the black box; the sweep itself is asynchronous and the
         // UI will learn the result through handleAutoSiteUpdate pushes.
-        noteDiagnostic(this, "home-error: " + error.getMessage() + " → forced discovery sweep");
+        noteDiagnostic(this, action + "-error: " + error.getMessage() + " → forced discovery sweep");
         SiteDiscovery.startForced(getApplicationContext(), this::handleAutoSiteUpdate);
+    }
+
+    private static boolean isSiteContentAction(String action) {
+        switch (action) {
+            case "home":
+            case "category":
+            case "tags":
+            case "tag-list":
+            case "recommend":
+            case "newest":
+            case "feed-pool":
+            case "topics":
+            case "topic":
+            case "rank":
+            case "original":
+            case "search":
+            case "detail":
+            case "episode":
+                return true;
+            default:
+                return false;
+        }
     }
 
     /** Origin comparison key: lowercase host form without trailing slash. */
@@ -281,8 +317,8 @@ public final class MainActivity extends Activity {
     private WebResourceResponse coverResponse(String path) {
         try {
             if (repository == null) return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found", null, null);
-            java.io.File file = repository.coverFile(path);
-            if (file == null) {
+            java.io.InputStream stream = repository.openCover(path);
+            if (stream == null) {
                 // 一张图缺失会连带几十个请求，限流到 5 秒一条，既留证据又不刷爆诊断日志。
                 long now = android.os.SystemClock.elapsedRealtime();
                 if (now - lastCoverMissAt > 5000) {
@@ -291,16 +327,15 @@ public final class MainActivity extends Activity {
                 }
                 return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found", null, null);
             }
-            String name = file.getName();
+            String name = path;
             String mime = name.endsWith(".webp") ? "image/webp"
                     : name.endsWith(".gif") ? "image/gif"
                     : name.endsWith(".png") ? "image/png" : "image/jpeg";
             java.util.Map<String, String> headers = new java.util.LinkedHashMap<>();
-            // 不交给 WebView 再缓存一份：真正的缓存是 covers-v2，清理才说得清。
-            headers.put("Cache-Control", "no-store");
+            // 文件名包含站点指纹、源路径和宽度，内容变化会生成新名字。
+            headers.put("Cache-Control", "public, max-age=31536000, immutable");
             headers.put("Access-Control-Allow-Origin", "*");
-            return new WebResourceResponse(mime, null, 200, "OK", headers,
-                    new java.io.FileInputStream(file));
+            return new WebResourceResponse(mime, null, 200, "OK", headers, stream);
         } catch (Exception error) {
             return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found", null, null);
         }
@@ -317,6 +352,7 @@ public final class MainActivity extends Activity {
             }
             @Override public void openFullscreen(JSONObject payload) {
                 runOnUiThread(() -> {
+                    hideFeed();
                     Intent intent = new Intent(MainActivity.this, PlayerActivity.class);
                     intent.putExtra("payload", payload.toString());
                     startActivity(intent);
@@ -326,6 +362,7 @@ public final class MainActivity extends Activity {
                 final String safe = id == null ? "" : id.replaceAll("[^0-9]", "");
                 if (safe.isEmpty()) return;
                 runOnUiThread(() -> {
+                    hideFeed();
                     if (webView == null) return;
                     webView.evaluateJavascript("window.hgOpenDetail && window.hgOpenDetail('" + safe + "')", null);
                 });
@@ -367,7 +404,11 @@ public final class MainActivity extends Activity {
             status.put("manual", custom.isEmpty() ? JSONObject.NULL : custom);
         } catch (Exception ignored) { }
         runOnUiThread(() -> {
-            if (isDestroyed() || webView == null) return;
+            if (isDestroyed()) return;
+            if (!uiResumed || webView == null) {
+                pendingAutoStatus = status;
+                return;
+            }
             webView.evaluateJavascript("window.hgAutoSite && window.hgAutoSite(" + status + ")", null);
             // Reload only on the final result; mid-run progress pushes must not
             // interrupt an ongoing discovery (recreate() would kill the check).
@@ -381,6 +422,13 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void flushPendingAutoStatus() {
+        if (isDestroyed() || !uiResumed || webView == null || pendingAutoStatus == null) return;
+        JSONObject status = pendingAutoStatus;
+        pendingAutoStatus = null;
+        handleAutoSiteUpdate(status);
+    }
+
     /** Applies a discovered origin, deferring the reload while the UI is visible.
      *  @param silent true when the origin came from the background optimisation pass
      *                (the user already has a working site, so a reload must not be
@@ -388,21 +436,16 @@ public final class MainActivity extends Activity {
     private void applyAutoOrigin(String auto, boolean silent) {
         if (auto == null || auto.isEmpty() || hotUpdates == null || hotSession == null) return;
         if (!hotUpdates.customOrigin().isEmpty()) return;
-        if (auto.equals(recreatedForAutoOrigin)) return;
-        // Compare normalized: "https://host" and "https://host/" are the same site.
-        if (normalize(auto).equals(normalize(hotSession.site.origin))) { pendingAutoOrigin = null; return; }
-        if (silent && uiResumed) {
-            pendingAutoOrigin = auto;
-            noteDiagnostic(this, "swap deferred (ui active): " + auto);
-            return;
-        }
         recreatedForAutoOrigin = auto;
         pendingAutoOrigin = null;
-        tryRecreate("auto=" + auto);
+        siteRuntime.preferOrigin(auto);
+        noteDiagnostic(this, (silent ? "auto candidate " : "auto rescue ") + auto
+                + " → active " + siteRuntime.activeOrigin());
     }
 
     @Override protected void onPause() {
         super.onPause();
+        if (webView != null) webView.onPause();
         if (feedView != null) feedView.pausePlayback();
     }
 
@@ -425,7 +468,8 @@ public final class MainActivity extends Activity {
         try {
             hotUpdates.rollback(hotSession);
             hotSession = hotUpdates.beginSession();
-            repository = new SiteRepository(this, hotSession.site);
+            siteRuntime.bindRules(hotSession.site);
+            repository = new SiteRepository(this, siteRuntime);
             store.clearCache();
             getSharedPreferences("hot-updates", MODE_PRIVATE).edit()
                     .putString("siteFingerprint", hotSession.site.fingerprint).apply();
@@ -492,7 +536,9 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (webView != null) webView.onResume();
         uiResumed = true;
+        hotHandler.post(this::flushPendingAutoStatus);
         applySystemBars();
         if (webView != null) UiRefreshRate.apply(this, webView);
         if (feedView != null) feedView.resumePlayback();
@@ -699,11 +745,13 @@ public final class MainActivity extends Activity {
             case "app-version": return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             case "site-origin": {
                 String custom = hotUpdates.customOrigin();
-                String resolved = SiteRepository.resolvedHostFor(hotSession.site.origin);
+                String current = siteRuntime.activeOrigin();
+                String resolved = SiteRepository.resolvedHostFor(current);
                 return new JSONObject().put("custom", custom.isEmpty() ? JSONObject.NULL : custom)
-                        .put("current", hotSession.site.origin)
+                        .put("current", current)
                         .put("resolved", resolved == null ? JSONObject.NULL : resolved)
                         .put("status", hotUpdates.customOriginStatus())
+                        .put("runtime", siteRuntime.status())
                         .put("diag", getSharedPreferences("app_diagnostics", MODE_PRIVATE).getString("log", ""));
             }
             case "set-site-origin": {
@@ -712,6 +760,7 @@ public final class MainActivity extends Activity {
                 // Informational only; the save is never blocked. Content requests fall
                 // back to a Chromium WebView channel when CDNs filter native TLS.
                 hotUpdates.setCustomOriginStatus(origin.isEmpty() ? null : verifyOrigin(origin));
+                if (!origin.isEmpty()) siteRuntime.preferOrigin(origin);
                 runOnUiThread(this::recreate);
                 return true;
             }
@@ -720,7 +769,10 @@ public final class MainActivity extends Activity {
                 status.put("throttled", SiteDiscovery.lastSuccessAge(this) < SiteDiscovery.minIntervalMs());
                 status.put("lastSuccessAgeMs", SiteDiscovery.lastSuccessAge(this));
                 String custom = hotUpdates.customOrigin();
-                return status.put("manual", custom.isEmpty() ? JSONObject.NULL : custom);
+                status.put("manual", custom.isEmpty() ? JSONObject.NULL : custom);
+                status.put("active", siteRuntime.activeOrigin());
+                status.put("runtime", siteRuntime.status());
+                return status;
             }
             case "discover-sites": {
                 // Manual tap: force a full run, ignore the 4-hour throttle — the
@@ -738,21 +790,9 @@ public final class MainActivity extends Activity {
             }
             case "cached": return store.cached(args.optString("key"));
             case "home": {
-                try {
-                    JSONObject result = repository.home();
-                    store.saveCache("home", result);
-                    return result;
-                } catch (Exception error) {
-                    // Content fetch failed: the cached origin is likely dead (site
-                    // rotated). Trigger a forced discovery sweep — throttled to one
-                    // per 3 minutes so a dead origin cannot spam the worker.
-                    // Discovery is async; the UI learns the result via pushes.
-                    // The main screen still shows the error for THIS load; the
-                    // next load (after discovery succeeds and re-creates the
-                    // session) will use the fresh origin.
-                    maybeTriggerDiscoveryOnError(error);
-                    throw error;
-                }
+                JSONObject result = repository.home();
+                store.saveCache("home", result);
+                return result;
             }
             case "category": {
                 String id = args.optString("id");
@@ -808,6 +848,13 @@ public final class MainActivity extends Activity {
                 store.saveCache("rank:" + args.optString("rank", "hot"), result);
                 return result;
             }
+            case "original": {
+                int page = args.optInt("page", 1);
+                JSONObject result = repository.original(args.optString("path"), page);
+                String path = result.optString("path");
+                store.saveCache("original:" + path + ":" + page, result);
+                return result;
+            }
             case "search": {
                 String term = args.optString("query").trim();
                 JSONObject result = repository.search(term);
@@ -821,7 +868,13 @@ public final class MainActivity extends Activity {
                 return result;
             }
             case "episode": return repository.episode(args.optString("id"), args.optInt("episode", 1));
-            case "cover": return repository.coverUrl(args.optString("url"), args.optBoolean("inline", false));
+            case "cover": return repository.coverUrl(
+                    args.optString("url"),
+                    args.optBoolean("inline", false),
+                    args.optInt("width", args.optBoolean("inline", false) ? 720 : 360),
+                    args.optString("refreshKind"),
+                    args.optString("refreshKey"));
+            case "cover-fast-config": return repository.coverFastConfig(args.optBoolean("refresh", false));
             case "library": return store.library();
             case "bookmark": {
                 boolean saved = store.toggleBookmark(args);
@@ -972,13 +1025,18 @@ public final class MainActivity extends Activity {
         @JavascriptInterface public void request(String requestId, String action, String argsText) {
             ExecutorService executor = "cover".equals(action) ? coverTasks : requests;
             executor.execute(() -> {
+                if (isDestroyed() || isFinishing()) return;
+                JSONObject args = null;
                 try {
-                    JSONObject args = new JSONObject(argsText);
+                    args = new JSONObject(argsText);
                     long started = android.os.SystemClock.elapsedRealtime();
                     Object result = dispatch(action, args);
                     long cost = android.os.SystemClock.elapsedRealtime() - started;
                     // 超过 8 秒就留痕：慢请求会占住桥接线程，拖累其他页面。
-                    if (cost > 8000) noteDiagnostic(MainActivity.this, "api-slow " + action + " " + cost + "ms");
+                    if (cost > 8000) {
+                        noteDiagnostic(MainActivity.this,
+                                "api-slow " + diagnosticAction(action, args) + " " + cost + "ms");
+                    }
                     String data;
                     if (result == null) data = "null";
                     else if (result instanceof JSONObject) data = result.toString();
@@ -993,14 +1051,25 @@ public final class MainActivity extends Activity {
                         if (!authUserId.isEmpty()) refreshAccountAfterAuth(authUserId);
                     });
                 } catch (Exception error) {
+                    if (isDestroyed() || isFinishing() || Thread.currentThread().isInterrupted()) return;
                     Log.e(TAG, action + " failed", error);
-                    noteDiagnostic(MainActivity.this, "api-fail " + action + " "
+                    noteDiagnostic(MainActivity.this, "api-fail " + diagnosticAction(action, args) + " "
                             + (error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage()));
+                    if (isSiteContentAction(action)) maybeTriggerDiscoveryOnError(action, error);
                     String script = "window.NativeCallbacks.reject(" + JSONObject.quote(requestId) + "," + JSONObject.quote(error.getMessage() == null ? "请求失败" : error.getMessage()) + ")";
                     runOnUiThread(() -> { if (!isDestroyed() && webView != null) webView.evaluateJavascript(script, null); });
                 }
             });
         }
+    }
+
+    private static String diagnosticAction(String action, JSONObject args) {
+        if (!"cover".equals(action)) return action;
+        String host = null;
+        try {
+            if (args != null) host = Uri.parse(args.optString("url")).getHost();
+        } catch (Exception ignored) { }
+        return "cover host=" + (host == null || host.isEmpty() ? "unknown" : host);
     }
 
     private void refreshAccountAfterAuth(String userId) {

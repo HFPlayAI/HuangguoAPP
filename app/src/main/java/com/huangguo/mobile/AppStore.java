@@ -6,6 +6,7 @@ import android.content.SharedPreferences;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -16,9 +17,11 @@ import java.util.Set;
 final class AppStore {
     private static final int HISTORY_LIMIT = 50;
     private final SharedPreferences preferences;
+    private final BoundedContentCache contentCache;
 
     AppStore(Context context) {
         preferences = context.getSharedPreferences("huangguo-data", Context.MODE_PRIVATE);
+        contentCache = new BoundedContentCache(new File(context.getCacheDir(), "content-cache-v1"));
     }
 
     private String scoped(String name) {
@@ -56,20 +59,29 @@ final class AppStore {
     }
 
     synchronized JSONObject cached(String key) {
+        JSONObject current = contentCache.read(key);
+        if (current != null) return current;
         try {
             String value = preferences.getString("cache:" + key, null);
-            return value == null ? null : new JSONObject(value);
-        } catch (Exception ignored) { return null; }
+            if (value == null) return null;
+            JSONObject legacy = new JSONObject(value);
+            contentCache.write(key, legacy);
+            preferences.edit().remove("cache:" + key).apply();
+            return legacy;
+        } catch (Exception ignored) {
+            preferences.edit().remove("cache:" + key).apply();
+            return null;
+        }
     }
 
     synchronized void saveCache(String key, JSONObject data) throws Exception {
         JSONObject entry = new JSONObject().put("at", System.currentTimeMillis()).put("data", data);
-        preferences.edit().putString("cache:" + key, entry.toString()).apply();
+        contentCache.write(key, entry);
     }
 
     /** 仅统计 cache: 前缀的目录缓存体积（收藏/历史不算缓存）。 */
     synchronized long cacheSizeBytes() {
-        long bytes = 0;
+        long bytes = contentCache.sizeBytes();
         for (java.util.Map.Entry<String, ?> entry : preferences.getAll().entrySet()) {
             if (!entry.getKey().startsWith("cache:")) continue;
             Object value = entry.getValue();
@@ -81,9 +93,26 @@ final class AppStore {
     }
 
     synchronized void clearCache() {
+        contentCache.clear();
         SharedPreferences.Editor editor = preferences.edit();
         for (String key : preferences.getAll().keySet()) if (key.startsWith("cache:")) editor.remove(key);
         editor.apply();
+    }
+
+    synchronized void migrateLegacyCache() {
+        SharedPreferences.Editor editor = preferences.edit();
+        boolean changed = false;
+        for (Map.Entry<String, ?> item : preferences.getAll().entrySet()) {
+            if (!item.getKey().startsWith("cache:") || !(item.getValue() instanceof String)) continue;
+            String key = item.getKey().substring("cache:".length());
+            try {
+                JSONObject entry = new JSONObject((String) item.getValue());
+                contentCache.write(key, entry);
+            } catch (Exception ignored) { }
+            editor.remove(item.getKey());
+            changed = true;
+        }
+        if (changed) editor.apply();
     }
 
     private JSONObject object(String key) {

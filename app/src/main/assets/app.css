@@ -124,3 +124,7 @@ html[data-theme=dark] .rank-tabs button.active{background:#ffd45b;color:#171409}
 .cache-stats{margin:0 0 12px;color:var(--muted);font-size:12px;line-height:1.7}
 .cache-stats b{color:var(--text);font-weight:700}
 .cache-stats .cache-total{display:block;margin-top:2px;font-size:11px;opacity:.8}
+
+@keyframes poster-shimmer{0%{background-position:130% 0}100%{background-position:-130% 0}}
+.poster.loading:before{animation:poster-shimmer 1.5s linear infinite}
+@media(prefers-reduced-motion:reduce){.poster.loading:before{animation:none}}

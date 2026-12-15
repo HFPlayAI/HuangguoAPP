@@ -35,7 +35,7 @@ function api(action, args = {}) {
 
 /** 推荐页标题点击：先摘掉原生播放层，再按普通详情流程打开。 */
 /** 清理内容缓存后，封面 URL 缓存必须一起失效，否则会拿着已被删除的地址去请求。 */
-window.hgCoversCleared = () => { coverRequests.clear(); };
+window.hgCoversCleared = () => { coverRequests.clear(); clearFastCoverCache(); };
 
 // 任何未捕获异常都写进诊断日志，避免"白屏后无从查起"。
 window.addEventListener('error', (event) => {
@@ -49,7 +49,6 @@ window.addEventListener('unhandledrejection', (event) => {
 
 window.hgFeedOpened = () => { state.feedAlive = true; };
 window.hgFeedClosed = () => { state.feedAlive = false; };
-
 window.hgOpenDetail = (id) => {
   if (!id) return;
   // 从推荐进详情，返回时要回到推荐（而不是首页），位置靠 FeedView 自己续播。
@@ -114,6 +113,34 @@ let predictiveFrame;
 let pendingPredictiveProgress = 0;
 let detailCard;
 const coverRequests = new Map();
+const coverFastInflight = new Map();
+const coverBlobUrls = new Map();
+const coverFastHostFailures = new Map();
+const coverWorkerPending = new Map();
+const COVER_FAST_HEDGE_MS = 650;
+const COVER_FAST_TIMEOUT_MS = 5000;
+const COVER_FAST_CONFIG_TTL_MS = 10 * 60 * 1000;
+const COVER_BLOB_LIMIT = 120;
+let coverWorker = null;
+let coverWorkerSequence = 0;
+let coverFastConfig = null;
+let coverFastConfigAt = 0;
+let coverFastConfigInflight = null;
+let coverFastRefreshing = null;
+let coverIndexedDbPromise = null;
+let coverBlobWrites = 0;
+const pendingCovers = new Map();
+const activeCovers = new Map();
+const MAX_ACTIVE_COVERS = 24;
+const MAX_HOST_COVERS = 16;
+const COVER_RETRY_DELAYS = [500, 1500, 4000, 10000, 30000, 60000];
+const COVER_HOST_BACKOFFS = [1500, 3000, 6000, 10000];
+const COVER_HOST_FAILURE_THRESHOLD = 3;
+const coverHostStates = new Map();
+let activeCoverFetches = 0;
+let visibleCoverImages = new Set();
+let coverPumpTimer = null;
+let coverPumpAt = 0;
 let bannerChanging = false;
 let bannerTimer;
 let lastDockTap = { tab: '', at: 0, navigated: false };
@@ -128,7 +155,9 @@ const icon = name => {
   const paths = {
     play: '<path d="m8 5 11 7-11 7z"/>',
     arrow: '<path d="m9 5 7 7-7 7"/>',
-    back: '<path d="m15 5-7 7 7 7"/>'
+    back: '<path d="m15 5-7 7 7 7"/>',
+    topics: '<rect x="3" y="4" width="7" height="7" rx="1.6"/><rect x="14" y="4" width="7" height="7" rx="1.6"/><rect x="3" y="13" width="7" height="7" rx="1.6"/><rect x="14" y="13" width="7" height="7" rx="1.6"/>',
+    settings: '<circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.09a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.09a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1z"/>'
   };
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name]}</svg>`;
 };
@@ -335,8 +364,11 @@ function homeTagBar() {
 }
 
 function homeSignature(data) {
-  return JSON.stringify([asArray(data.featured), asArray(data.homepageRecommend), asArray(data.homepageNewest), asArray(data.homepageHot), asArray(data.recommend?.items), asArray(data.newest?.items)]
-    .map(list => list.map(item => [item.id, item.title, item.episodeLabel, item.score])));
+  return JSON.stringify([
+    asArray(data.featured), asArray(data.homepageOriginal), asArray(data.homepageRecommend),
+    asArray(data.homepageNewest), asArray(data.homepageHot), asArray(data.recommend?.items), asArray(data.newest?.items),
+    data.homepageOriginalTitle || '', data.homepageOriginalPath || ''
+  ].map(entry => Array.isArray(entry) ? entry.map(item => [item.id, item.title, item.episodeLabel, item.score]) : entry));
 }
 function listSignature(data) {
   return JSON.stringify(asArray(data.items).map(item => [item.id, item.title, item.episodeLabel, item.score]));
@@ -382,99 +414,715 @@ function applyBannerPalette(image) {
 }
 
 function coverKey(url) {
-  try { return new URL(url).pathname; } catch { return String(url).split('?')[0]; }
+  try {
+    const parsed = new URL(url);
+    return `${parsed.host}${parsed.pathname}`;
+  } catch {
+    return String(url).split('?')[0];
+  }
 }
-function getCover(url, inline) {
-  // 首屏轮播要读像素算配色，canvas 必须同源 → 那条走 base64；其余走本地 URL 流式加载。
-  const key = coverKey(url) + (inline ? '#hero' : '');
+function coverHost(url) {
+  try { return new URL(url).host.toLowerCase(); } catch { return 'invalid'; }
+}
+function coverHostState(host) {
+  let state = coverHostStates.get(host);
+  if (!state) {
+    state = {
+      active: 0,
+      failures: 0,
+      failureKeys: new Set(),
+      cooldownUntil: 0,
+      probeJob: null,
+      lastProbeImage: null,
+      lastFailureAt: 0
+    };
+    coverHostStates.set(host, state);
+  }
+  return state;
+}
+function isCoverHostFailure(error) {
+  if (error?.coverStage === 'image') return false;
+  const message = String(error?.message || '').toLowerCase();
+  return !/(解密|格式|无法解码|无效图片|图片无法|签名|刷新|请求失败（4\d\d）)/.test(message);
+}
+function markCoverHostFailure(url, error) {
+  if (!isCoverHostFailure(error)) return false;
+  const state = coverHostState(coverHost(url));
+  const now = Date.now();
+  const key = coverKey(url);
+  state.lastFailureAt = now;
+  if (state.failureKeys.has(key)) return false;
+  state.failureKeys.add(key);
+  if (state.failureKeys.size > 64) state.failureKeys.clear();
+  state.failures = Math.min(state.failures + 1, COVER_HOST_BACKOFFS.length);
+  if (state.failures < COVER_HOST_FAILURE_THRESHOLD) return false;
+  const delay = COVER_HOST_BACKOFFS[Math.min(Math.max(state.failures, 1) - 1, COVER_HOST_BACKOFFS.length - 1)];
+  state.cooldownUntil = Math.max(state.cooldownUntil, now + delay);
+  state.probeJob = null;
+  scheduleCoverPump(delay);
+  return true;
+}
+function markCoverHostSuccess(url) {
+  const host = coverHost(url);
+  const state = coverHostStates.get(host);
+  if (!state || (state.failures === 0 && state.failureKeys.size === 0)) return;
+  state.failures = 0;
+  state.failureKeys.clear();
+  state.cooldownUntil = 0;
+  state.probeJob = null;
+  state.lastProbeImage = null;
+  state.lastFailureAt = 0;
+  content.querySelectorAll('img[data-cover][data-failure-scope="host"]').forEach(image => {
+    if (!image.isConnected || image.naturalWidth > 0 || coverHost(image.dataset.cover) !== host) return;
+    delete image.dataset.retryAfter;
+    delete image.dataset.retryCount;
+    delete image.dataset.failureScope;
+    if (visibleCoverImages.has(image)) pendingCovers.set(image, coverPriority(image));
+  });
+  scheduleCoverPump(0);
+}
+
+function fastCoverDeliveryUrl(value, config) {
+  if (!config?.webpBase || !Array.isArray(config.webpHosts) || !config.webpHosts.length) return value;
+  try {
+    const source = new URL(value);
+    if (source.protocol !== 'https:') return value;
+    if (!config.webpHosts.some(host => String(host).toLowerCase() === source.hostname.toLowerCase())) return value;
+    if (!/\.(jpe?g|png|bmp)$/i.test(source.pathname) || source.pathname.startsWith('/static/')) return value;
+    if (config.origin) {
+      const page = new URL(config.origin);
+      if (source.origin === page.origin && source.pathname.startsWith('/upload/')) return value;
+    }
+    return String(config.webpBase).replace(/\/+$/, '') + source.pathname + '.webp';
+  } catch {
+    return value;
+  }
+}
+
+function coverDatabase() {
+  if (!('indexedDB' in window)) return Promise.reject(new Error('IndexedDB 不可用'));
+  if (!coverIndexedDbPromise) {
+    coverIndexedDbPromise = new Promise((resolve, reject) => {
+      const request = indexedDB.open('huangguo-cover-blobs', 1);
+      request.onupgradeneeded = () => {
+        const database = request.result;
+        if (database.objectStoreNames.contains('covers')) return;
+        const store = database.createObjectStore('covers', { keyPath: 'key' });
+        store.createIndex('at', 'at');
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error || new Error('封面缓存打开失败'));
+    });
+  }
+  return coverIndexedDbPromise;
+}
+
+async function coverBlobGet(key) {
+  try {
+    const database = await coverDatabase();
+    return await new Promise((resolve, reject) => {
+      const transaction = database.transaction('covers', 'readonly');
+      const request = transaction.objectStore('covers').get(key);
+      request.onsuccess = () => resolve(request.result?.blob || null);
+      request.onerror = () => reject(request.error || new Error('封面缓存读取失败'));
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function pruneCoverBlobs() {
+  try {
+    const database = await coverDatabase();
+    await new Promise(resolve => {
+      const transaction = database.transaction('covers', 'readwrite');
+      const store = transaction.objectStore('covers');
+      const countRequest = store.count();
+      countRequest.onsuccess = () => {
+        let excess = countRequest.result - COVER_BLOB_LIMIT;
+        if (excess <= 0) return;
+        const cursorRequest = store.index('at').openCursor();
+        cursorRequest.onsuccess = () => {
+          const cursor = cursorRequest.result;
+          if (!cursor || excess <= 0) return;
+          cursor.delete();
+          excess -= 1;
+          cursor.continue();
+        };
+      };
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => resolve();
+      transaction.onabort = () => resolve();
+    });
+  } catch { }
+}
+
+async function coverBlobPut(key, blob) {
+  try {
+    const database = await coverDatabase();
+    await new Promise((resolve, reject) => {
+      const transaction = database.transaction('covers', 'readwrite');
+      transaction.objectStore('covers').put({ key, blob, at: Date.now() });
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error || new Error('封面缓存写入失败'));
+      transaction.onabort = () => reject(transaction.error || new Error('封面缓存写入中止'));
+    });
+    coverBlobWrites += 1;
+    if (coverBlobWrites % 20 === 0) pruneCoverBlobs();
+  } catch { }
+}
+
+function rememberFastCoverBlob(key, blob) {
+  const existing = coverBlobUrls.get(key);
+  if (existing) {
+    coverBlobUrls.delete(key);
+    coverBlobUrls.set(key, existing);
+    return existing.url;
+  }
+  const url = URL.createObjectURL(blob);
+  coverBlobUrls.set(key, { url });
+  if (coverBlobUrls.size > COVER_BLOB_LIMIT) {
+    const used = new Set([...document.images].map(image => image.getAttribute('src')));
+    for (const [oldKey, entry] of coverBlobUrls) {
+      if (coverBlobUrls.size <= COVER_BLOB_LIMIT) break;
+      if (used.has(entry.url)) continue;
+      coverBlobUrls.delete(oldKey);
+      try { URL.revokeObjectURL(entry.url); } catch { }
+    }
+  }
+  return url;
+}
+
+function deleteCoverDatabase() {
+  const current = coverIndexedDbPromise;
+  coverIndexedDbPromise = null;
+  if (!current) return;
+  current.then(database => database.close()).catch(() => { }).finally(() => {
+    try { indexedDB.deleteDatabase('huangguo-cover-blobs'); } catch { }
+  });
+}
+
+function clearFastCoverCache() {
+  coverFastConfig = null;
+  coverFastConfigAt = 0;
+  coverFastConfigInflight = null;
+  coverFastRefreshing = null;
+  coverFastHostFailures.clear();
+  coverFastInflight.clear();
+  for (const [id, pending] of coverWorkerPending) {
+    pending.reject(new Error('封面缓存已清理'));
+    try { coverWorker?.postMessage({ type: 'cancel', id }); } catch { }
+  }
+  coverWorkerPending.clear();
+  const entries = [...coverBlobUrls.values()];
+  coverBlobUrls.clear();
+  for (const entry of entries) {
+    setTimeout(() => { try { URL.revokeObjectURL(entry.url); } catch { } }, 60000);
+  }
+  deleteCoverDatabase();
+}
+
+function getCoverFastConfig(refresh = false) {
+  const fresh = coverFastConfig
+    && Date.now() - coverFastConfigAt < COVER_FAST_CONFIG_TTL_MS;
+  if (!refresh && fresh) return Promise.resolve(coverFastConfig);
+  if (!refresh && coverFastConfigInflight) return coverFastConfigInflight;
+  let task;
+  task = api('cover-fast-config', { refresh: !!refresh }).then(config => {
+    if (!config?.key || !config?.iv) throw new Error('封面直连配置无效');
+    coverFastConfig = config;
+    coverFastConfigAt = Date.now();
+    if (refresh) coverFastHostFailures.clear();
+    return config;
+  }).finally(() => {
+    if (coverFastConfigInflight === task) coverFastConfigInflight = null;
+  });
+  coverFastConfigInflight = task;
+  return task;
+}
+
+function getCoverWorker() {
+  if (coverWorker) return coverWorker;
+  const worker = new Worker('cover-worker.js');
+  worker.onmessage = event => {
+    const message = event.data || {};
+    const pending = coverWorkerPending.get(message.id);
+    if (!pending) return;
+    coverWorkerPending.delete(message.id);
+    if (message.ok) pending.resolve({ bytes: new Uint8Array(message.bytes), mime: message.mime });
+    else pending.reject(new Error(message.error || '封面直连失败'));
+  };
+  worker.onerror = event => {
+    const error = new Error(event?.message || '封面 Worker 异常');
+    for (const pending of coverWorkerPending.values()) pending.reject(error);
+    coverWorkerPending.clear();
+    try { worker.terminate(); } catch { }
+    if (coverWorker === worker) coverWorker = null;
+  };
+  coverWorker = worker;
+  return worker;
+}
+
+function startWorkerCover(url, config) {
+  const id = ++coverWorkerSequence;
+  const worker = getCoverWorker();
+  const promise = new Promise((resolve, reject) => {
+    coverWorkerPending.set(id, { resolve, reject });
+    worker.postMessage({
+      type: 'fetch',
+      id,
+      url,
+      key: config.key,
+      iv: config.iv,
+      timeout: COVER_FAST_TIMEOUT_MS
+    });
+  });
+  return {
+    promise,
+    cancel() {
+      if (!coverWorkerPending.delete(id)) return;
+      try { worker.postMessage({ type: 'cancel', id }); } catch { }
+    }
+  };
+}
+
+function requestFastCoverBytes(url, config) {
+  const preferred = fastCoverDeliveryUrl(url, config);
+  if (preferred === url) return startWorkerCover(url, config).promise;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let fallback = null;
+    let timer = 0;
+    let primaryDone = false;
+    let fallbackDone = false;
+    let primaryError = null;
+    let fallbackError = null;
+    const primary = startWorkerCover(preferred, config);
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      primary.cancel();
+      fallback?.cancel();
+      resolve(result);
+    };
+    const failIfDone = () => {
+      if (settled || !primaryDone || !fallbackDone) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(fallbackError || primaryError || new Error('封面加载失败'));
+    };
+    const startFallback = () => {
+      if (fallback || settled) return;
+      fallback = startWorkerCover(url, config);
+      fallback.promise.then(finish, error => {
+        fallbackDone = true;
+        fallbackError = error;
+        failIfDone();
+      });
+    };
+    primary.promise.then(finish, error => {
+      primaryDone = true;
+      primaryError = error;
+      if (!fallback) startFallback();
+      else failIfDone();
+    });
+    timer = setTimeout(startFallback, COVER_FAST_HEDGE_MS);
+  });
+}
+
+function markFastHostFailure(host) {
+  const now = Date.now();
+  let state = coverFastHostFailures.get(host);
+  if (!state || now - state.lastAt > 10000) {
+    state = { count: 0, lastAt: 0, until: 0 };
+  }
+  state.count += 1;
+  state.lastAt = now;
+  if (state.count >= 3) state.until = now + 15000;
+  coverFastHostFailures.set(host, state);
+}
+
+function getFastCoverUrl(url) {
+  const key = coverKey(url);
+  const host = coverHost(url);
+  const cached = coverBlobUrls.get(key);
+  if (cached) {
+    coverBlobUrls.delete(key);
+    coverBlobUrls.set(key, cached);
+    return Promise.resolve(cached.url);
+  }
+  if (coverFastInflight.has(key)) return coverFastInflight.get(key);
+  let task;
+  task = (async () => {
+    const stored = await coverBlobGet(key);
+    if (stored && stored.size > 0) return rememberFastCoverBlob(key, stored);
+    if ((coverFastHostFailures.get(host)?.until || 0) > Date.now()) return '';
+    const config = await getCoverFastConfig(false);
+    const decoded = await requestFastCoverBytes(url, config);
+    const blob = new Blob([decoded.bytes], { type: decoded.mime || 'image/jpeg' });
+    const objectUrl = rememberFastCoverBlob(key, blob);
+    coverBlobPut(key, blob);
+    coverFastHostFailures.delete(host);
+    return objectUrl;
+  })().catch(error => {
+    markFastHostFailure(host);
+    if (/解密|凭据/.test(String(error?.message || ''))) {
+      coverFastConfig = null;
+      coverFastConfigAt = 0;
+      if (!coverFastRefreshing) {
+        let refreshTask;
+        refreshTask = getCoverFastConfig(true).catch(() => { }).finally(() => {
+          if (coverFastRefreshing === refreshTask) coverFastRefreshing = null;
+        });
+        coverFastRefreshing = refreshTask;
+      }
+    }
+    return '';
+  }).finally(() => {
+    if (coverFastInflight.get(key) === task) coverFastInflight.delete(key);
+  });
+  coverFastInflight.set(key, task);
+  return task;
+}
+
+function getCover(url, inline, requestedWidth, source) {
+  const width = Number(requestedWidth) >= 600 ? 720 : 360;
+  const locator = source?.refreshKind && source?.refreshKey
+    ? `#${source.refreshKind}:${source.refreshKey}` : '';
+  const key = coverKey(url) + (width === 720 ? '#hero' : '') + locator;
   if (coverRequests.has(key)) return coverRequests.get(key);
-  const request = api('cover', { url, inline: !!inline }).catch(error => { coverRequests.delete(key); throw error; });
+  const request = (async () => {
+    if (!inline) {
+      const fast = await getFastCoverUrl(url);
+      if (fast) return fast;
+    }
+    return api('cover', {
+      url,
+      inline: !!inline,
+      width,
+      refreshKind: source?.refreshKind || '',
+      refreshKey: source?.refreshKey || ''
+    });
+  })().catch(error => {
+    if (coverRequests.get(key) === request) coverRequests.delete(key);
+    throw error;
+  });
   coverRequests.set(key, request);
   if (coverRequests.size > 80) coverRequests.delete(coverRequests.keys().next().value);
   return request;
 }
+
+function coverSourceHint(image) {
+  if (image.dataset.coverRefreshKind && image.dataset.coverRefreshKey) {
+    return { refreshKind: image.dataset.coverRefreshKind, refreshKey: image.dataset.coverRefreshKey };
+  }
+  const owner = image.closest('[data-open-id], [data-history-id]')
+    || image.closest('.hero-slide,.category-spotlight')?.querySelector('[data-open-id]');
+  const id = owner?.dataset.openId || owner?.dataset.historyId || '';
+  if (/^\d+$/.test(id)) return { refreshKind: 'detail', refreshKey: id };
+  const topic = image.closest('[data-topic-slug]');
+  if (topic?.dataset.topicSlug) return { refreshKind: 'topic', refreshKey: topic.dataset.topicSlug };
+  return null;
+}
+
+async function fetchBannerCover(url, source) {
+  const state = coverHostState(coverHost(url));
+  let probeToken = null;
+  while (true) {
+    const now = Date.now();
+    const wait = Math.max(0, state.cooldownUntil - now);
+    if (activeCoverFetches === 0 && state.active === 0 && wait === 0
+        && !(state.failures > 0 && state.probeJob)) {
+      activeCoverFetches += 1;
+      state.active += 1;
+      if (state.failures > 0) {
+        probeToken = {};
+        state.probeJob = probeToken;
+      }
+      break;
+    }
+    await new Promise(resolve => setTimeout(resolve, Math.max(50, Math.min(wait || 100, 250))));
+  }
+  try {
+    const data = await getCover(url, false, 720, source);
+    markCoverHostSuccess(url);
+    return data;
+  } catch (error) {
+    markCoverHostFailure(url, error);
+    throw error;
+  } finally {
+    activeCoverFetches = Math.max(0, activeCoverFetches - 1);
+    state.active = Math.max(0, state.active - 1);
+    if (state.probeJob === probeToken) state.probeJob = null;
+    pumpCovers();
+  }
+}
+
+function coverPriority(image) {
+  if (image.classList.contains('hero-image')) return -1e9;
+  const viewport = scroll.getBoundingClientRect();
+  const box = image.getBoundingClientRect();
+  const middle = (box.top + box.bottom) / 2;
+  return Math.abs(middle - (viewport.top + viewport.bottom) / 2);
+}
+
+function scheduleCoverPump(delay) {
+  const wait = Math.max(50, delay || 0);
+  const at = Date.now() + wait;
+  if (coverPumpTimer && coverPumpAt <= at) return;
+  clearTimeout(coverPumpTimer);
+  coverPumpAt = at;
+  coverPumpTimer = setTimeout(() => {
+    coverPumpTimer = null;
+    coverPumpAt = 0;
+    pumpCovers();
+  }, wait);
+}
+
+function queueVisibleCover(image) {
+  if (!image?.isConnected || image.naturalWidth > 0) return;
+  if (!image.dataset.cover || !visibleCoverImages.has(image)) return;
+  pendingCovers.set(image, coverPriority(image));
+  if (activeCovers.has(image)) return;
+  pumpCovers();
+}
+
+function pumpCovers() {
+  if (coverPumpTimer) {
+    clearTimeout(coverPumpTimer);
+    coverPumpTimer = null;
+  }
+  coverPumpAt = 0;
+  for (const image of pendingCovers.keys()) {
+    if (!image.isConnected || image.naturalWidth > 0 || !image.dataset.cover || !visibleCoverImages.has(image)) {
+      pendingCovers.delete(image);
+    }
+  }
+  if (document.hidden) return;
+  const now = Date.now();
+  const candidates = [...pendingCovers.keys()]
+    .filter(image => visibleCoverImages.has(image) && !activeCovers.has(image))
+    .sort((a, b) => (pendingCovers.get(a) ?? 0) - (pendingCovers.get(b) ?? 0));
+  const probeCandidates = new Map();
+  for (const image of candidates) {
+    const host = coverHost(image.dataset.cover);
+    const hostState = coverHostState(host);
+    if (hostState.failures < COVER_HOST_FAILURE_THRESHOLD || hostState.probeJob
+        || hostState.cooldownUntil > now || Number(image.dataset.retryAfter || 0) > now) continue;
+    const current = probeCandidates.get(host);
+    if (!current) {
+      probeCandidates.set(host, image);
+      continue;
+    }
+    const currentPreferred = current !== hostState.lastProbeImage;
+    const nextPreferred = image !== hostState.lastProbeImage;
+    const currentRetries = Number(current.dataset.retryCount || 0);
+    const nextRetries = Number(image.dataset.retryCount || 0);
+    if ((nextPreferred && !currentPreferred)
+        || (nextPreferred === currentPreferred && nextRetries < currentRetries)) {
+      probeCandidates.set(host, image);
+    }
+  }
+  let nextDue = Infinity;
+  for (const image of candidates) {
+    if (activeCoverFetches >= MAX_ACTIVE_COVERS) break;
+    const host = coverHost(image.dataset.cover);
+    const hostState = coverHostState(host);
+    if (hostState.active >= MAX_HOST_COVERS) continue;
+    const due = Number(image.dataset.retryAfter || 0);
+    if (due > now) {
+      nextDue = Math.min(nextDue, due - now);
+      continue;
+    }
+    if (hostState.cooldownUntil > now) {
+      nextDue = Math.min(nextDue, hostState.cooldownUntil - now);
+      continue;
+    }
+    const degraded = hostState.failures >= COVER_HOST_FAILURE_THRESHOLD;
+    if (degraded && (hostState.probeJob || probeCandidates.get(host) !== image)) continue;
+    pendingCovers.delete(image);
+    activeCoverFetches += 1;
+    hostState.active += 1;
+    if (degraded) hostState.lastProbeImage = image;
+    const job = Promise.resolve()
+      .then(() => loadCoverInto(image))
+      .finally(() => {
+        if (hostState.probeJob === job) hostState.probeJob = null;
+        if (activeCovers.get(image) === job) activeCovers.delete(image);
+        if (hostState.active === 0 && hostState.failures === 0 && hostState.probeJob === null) {
+          coverHostStates.delete(coverHost(image.dataset.cover));
+        }
+        pumpCovers();
+      });
+    activeCovers.set(image, job);
+    if (degraded) hostState.probeJob = job;
+  }
+  for (const image of pendingCovers.keys()) {
+    if (!visibleCoverImages.has(image)) continue;
+    const wait = Number(image.dataset.retryAfter || 0) - Date.now();
+    if (wait > 0) nextDue = Math.min(nextDue, wait);
+  }
+  if (nextDue < Infinity) scheduleCoverPump(nextDue);
+}
+
 async function loadCoverInto(image) {
   const url = image.dataset.cover;
-  if (image.dataset.loading === '1') return;
   if (!url) {
     image.closest('.poster')?.classList.remove('loading');
     image.closest('.poster')?.classList.add('fallback');
     return;
   }
-  image.dataset.loading = '1';
   const poster = image.closest('.poster');
+  poster?.classList.remove('fallback', 'has-image');
+  poster?.classList.add('loading');
+  const hostState = coverHostState(coverHost(url));
+  let hostFailure = false;
+  let fetchReleased = false;
+  const releaseFetch = () => {
+    if (fetchReleased) return;
+    fetchReleased = true;
+    activeCoverFetches = Math.max(0, activeCoverFetches - 1);
+    hostState.active = Math.max(0, hostState.active - 1);
+    pumpCovers();
+  };
   try {
-    const inline = image.classList.contains('hero-image');
+    const hero = image.classList.contains('hero-image');
+    // 720 宽 Hero 也走本地同源 URL 流式读取，不再做 base64 膨胀，也不和卡片重复下载。
     let data;
-    try { data = await getCover(url, inline); }
-    catch { await new Promise(resolve => setTimeout(resolve, 450)); data = await getCover(url, inline); }
+    try {
+      data = await getCover(url, false, hero ? 720 : 360, coverSourceHint(image));
+      markCoverHostSuccess(url);
+    } catch (error) {
+      hostFailure = markCoverHostFailure(url, error);
+      throw error;
+    } finally {
+      releaseFetch();
+    }
     if (!image.isConnected || image.dataset.cover !== url) return;
+    if (!data) {
+      const error = new Error('封面地址为空');
+      error.coverStage = 'image';
+      throw error;
+    }
     await new Promise((resolve, reject) => {
-      image.onload = () => { image.onload = image.onerror = null; resolve(); };
-      image.onerror = () => { image.onload = image.onerror = null; reject(new Error('图片无法解码')); };
+      let settled = false;
+      const finish = error => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        image.onload = image.onerror = null;
+        if (error) reject(error);
+        else resolve();
+      };
+      const timer = setTimeout(() => {
+        const error = new Error('图片解码超时');
+        error.coverStage = 'image';
+        finish(error);
+      }, 10000);
+      image.onload = () => finish();
+      image.onerror = () => {
+        const error = new Error('图片无法解码');
+        error.coverStage = 'image';
+        finish(error);
+      };
       image.src = data;
-      if (image.complete && image.naturalWidth > 0) { image.onload = image.onerror = null; resolve(); }
+      if (image.complete && image.naturalWidth > 0) finish();
     });
     if (!image.isConnected || image.dataset.cover !== url) return;
     poster?.classList.remove('loading', 'fallback');
     poster?.classList.add('has-image');
     delete image.dataset.retryAfter;
+    delete image.dataset.retryCount;
+    delete image.dataset.failureScope;
+    observer?.unobserve(image);
     if (image.classList.contains('hero-image')) applyBannerPalette(image);
   } catch (error) {
-    // 连同 hero 规格的缓存一起失效，否则内联图会一直拿到旧（可能已失效）的结果。
-    coverRequests.delete(coverKey(url));
-    coverRequests.delete(coverKey(url) + '#hero');
-    if (image.isConnected) {
+    if (image.isConnected && image.dataset.cover === url) {
       image.removeAttribute('src');
       poster?.classList.remove('loading');
       poster?.classList.add('fallback');
-      image.dataset.retryAfter = String(Date.now() + (error.message === '图片无法解码' ? 300000 : 30000));
+      const attempt = Number(image.dataset.retryCount || 0) + 1;
+      const delay = COVER_RETRY_DELAYS[Math.min(attempt - 1, COVER_RETRY_DELAYS.length - 1)];
+      const hostState = hostFailure ? coverHostState(coverHost(url)) : null;
+      const wait = Math.max(delay, hostState ? hostState.cooldownUntil - Date.now() : 0);
+      image.dataset.retryCount = String(attempt);
+      image.dataset.retryAfter = String(Date.now() + wait);
+      if (hostFailure) image.dataset.failureScope = 'host';
+      else delete image.dataset.failureScope;
+      if (visibleCoverImages.has(image)) {
+        pendingCovers.set(image, coverPriority(image));
+        scheduleCoverPump(wait);
+      }
     }
     const id = image.closest('[data-open-id]')?.dataset.openId || image.closest('.hero-slide,.category-spotlight')?.querySelector('[data-open-id]')?.dataset.openId || 'unknown';
     console.warn('封面加载失败', id, (() => { try { return new URL(url).host; } catch { return 'invalid'; } })(), error.message);
-  } finally { delete image.dataset.loading; }
+  } finally {
+    releaseFetch();
+  }
 }
 
 function retryFailedImages(force = false) {
-  const viewport = scroll.getBoundingClientRect();
-  content.querySelectorAll('img[data-cover]').forEach(image => {
-    if (image.naturalWidth > 0 || image.dataset.loading === '1') return;
-    if (!force && Date.now() < Number(image.dataset.retryAfter || 0)) return;
-    const card = image.closest('.poster');
-    if (card && !card.classList.contains('fallback')) return;
-    const box = image.getBoundingClientRect();
-    if (box.bottom < viewport.top - 320 || box.top > viewport.bottom + 320) return;
-    const row = image.closest('.film-row');
-    if (row) {
-      const visible = row.getBoundingClientRect();
-      if (box.right < visible.left - 250 || box.left > visible.right + 250) return;
+  if (force) {
+    for (const state of coverHostStates.values()) {
+      state.failures = 0;
+      state.cooldownUntil = 0;
+      state.probeJob = null;
+      state.lastFailureAt = 0;
     }
-    card?.classList.remove('fallback');
-    card?.classList.add('loading');
-    loadCoverInto(image);
+  }
+  [...visibleCoverImages].forEach(image => {
+    if (!image.isConnected || image.naturalWidth > 0) return;
+    if (force) {
+      delete image.dataset.retryAfter;
+      delete image.dataset.retryCount;
+      delete image.dataset.failureScope;
+    }
+    queueVisibleCover(image);
   });
+  if (force) pumpCovers();
 }
-let coverScrollTimer;
+let coverScrollFrame = 0;
 scroll.addEventListener('scroll', () => {
-  clearTimeout(coverScrollTimer);
-  coverScrollTimer = setTimeout(() => retryFailedImages(), 160);
+  if (coverScrollFrame) return;
+  coverScrollFrame = requestAnimationFrame(() => {
+    coverScrollFrame = 0;
+    pumpCovers();
+  });
 }, { passive: true });
 window.addEventListener('online', () => retryFailedImages(true));
+document.addEventListener('visibilitychange', () => { if (!document.hidden) pumpCovers(); });
+function observeCoverImages(images) {
+  if (!observer) return;
+  images.forEach(image => {
+    if (image.naturalWidth > 0) {
+      observer.unobserve(image);
+      return;
+    }
+    if (!image.dataset.cover) {
+      image.closest('.poster')?.classList.remove('loading');
+      image.closest('.poster')?.classList.add('fallback');
+      return;
+    }
+    observer.observe(image);
+  });
+}
 function hydrateImages(root = content) {
   if (observer) observer.disconnect();
+  pendingCovers.clear();
+  visibleCoverImages = new Set();
   observer = new IntersectionObserver(entries => {
     entries.forEach(entry => {
-      if (!entry.isIntersecting) return;
       const image = entry.target;
-      observer.unobserve(image);
-      loadCoverInto(image);
+      if (entry.isIntersecting) {
+        visibleCoverImages.add(image);
+        queueVisibleCover(image);
+      } else {
+        visibleCoverImages.delete(image);
+      }
     });
-  }, { root: scroll, rootMargin: '320px' });
-  root.querySelectorAll('img[data-cover]').forEach((image, index) => {
-    if (image.naturalWidth > 0) return;
-    if (index < 14 || image.classList.contains('hero-image')) loadCoverInto(image);
-    else observer.observe(image);
-  });
+  }, { root: scroll, rootMargin: '240px' });
+  observeCoverImages([...root.querySelectorAll('img[data-cover]')]);
 }
 
 function activeCampaigns() {
@@ -545,7 +1193,8 @@ async function changeBanner(targetIndex, direction, automatic = false) {
   let incoming = null;
   try {
     const item = slides[targetIndex];
-    const data = item.kind === 'campaign' ? campaignArtwork(item) : await getCover(item.cover);
+    const source = item.id ? { refreshKind: 'detail', refreshKey: String(item.id) } : null;
+    const data = item.kind === 'campaign' ? campaignArtwork(item) : await fetchBannerCover(item.cover, source);
     const template = document.createElement('template');
     template.innerHTML = heroSlide(item, targetIndex, slides.length);
     incoming = template.content.firstElementChild;
@@ -585,11 +1234,11 @@ function renderHome() {
   content.innerHTML = `<div class="home-page"><div class="hero" data-hero="1">${heroSlide(selected, index, slides.length)}</div>
       <div class="hero-dots">${slides.map((_, i) => `<i class="${i === index ? 'active' : ''}" data-slide="${i}"></i>`).join('')}</div>
       ${homeTagBar()}
+      ${section(data.homepageOriginalTitle || '黄果原创', asArray(data.homepageOriginal), 'original')}
       ${section('精选推荐', asArray(data.homepageRecommend).length ? asArray(data.homepageRecommend) : asArray(data.recommend?.items).slice(0, 12), 'recommend')}
       ${section('最近上新', asArray(data.homepageNewest).length ? asArray(data.homepageNewest) : asArray(data.newest?.items).slice(0, 12), 'newest')}
       ${section('热播短剧', asArray(data.homepageHot), 'rank')}</div>`;
   hydrateImages();
-  slides.forEach(item => { if (item.cover) getCover(item.cover).catch(() => {}); });
   scheduleBannerAuto();
 }
 
@@ -614,9 +1263,19 @@ function refreshMissingImages(items) {
     const image = button.querySelector('img[data-cover]') || button.closest('.hero-slide,.category-spotlight')?.querySelector('img[data-cover]');
     const cover = byId.get(button.dataset.openId);
     if (!image || !cover || image.naturalWidth > 0) return;
+    const changed = image.dataset.cover !== cover;
     image.dataset.cover = cover;
-    delete image.dataset.loading;
-    loadCoverInto(image);
+    if (changed) {
+      image.removeAttribute('src');
+      delete image.dataset.retryAfter;
+      delete image.dataset.retryCount;
+      delete image.dataset.failureScope;
+      const poster = image.closest('.poster');
+      poster?.classList.remove('fallback', 'has-image');
+      poster?.classList.add('loading');
+      observer?.observe(image);
+    }
+    queueVisibleCover(image);
   });
 }
 
@@ -731,7 +1390,8 @@ function renderSettingsBody() {
     <section class="settings-library"><h2>片单管理</h2><p>${state.account.loggedIn ? '清空后会同步到当前账号的其他设备。' : '清空当前设备保存的片单。'}</p>
       <button type="button" data-clear="history" ${asArray(state.library?.progress).length ? '' : 'disabled'}>清空观看历史</button>
       <button type="button" data-clear="bookmarks" ${asArray(state.library?.bookmarks).length ? '' : 'disabled'}>清空我的收藏</button></section>
-    <section class="settings-site"><h2>站点地址</h2><p>启动时自动从官方发布页获取最新地址并测速，使用最快的；地址失效后重进应用即可自动更换。也可手动粘贴地址，手动地址优先。</p>
+    <section class="settings-site"><h2>站点地址</h2><p>默认优先使用两个永久直连高速站点；均失效时自动从发布页查找可用地址。也可手动粘贴地址，手动地址优先。</p>
+      <p class="site-tip">如果站点失效，请点击下方“检测最新地址”，会自动抓取当前可用地址，请耐心等待。</p>
       <form id="site-origin-form" class="site-form">
         <input id="site-origin-input" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="例如：eehwl.gkudvxhjh.cc" aria-label="替代站点地址">
         <p class="site-current site-log" data-site-auto hidden></p>
@@ -893,6 +1553,7 @@ const rankTabs = [['hot', '热播榜'], ['recommend', '推荐榜'], ['potential'
 function listingTitle(listing) {
   if (listing.kind === 'topic') return listing.title || '专题';
   if (listing.kind === 'rank') return '热播短剧';
+  if (listing.kind === 'original') return '黄果原创';
   if (listing.kind === 'score') return '按评分排序';
   if (listing.kind === 'tag-list') return `#${String(listing.label || listing.slug).replace(/^#+/, '')}`;
   return listing.kind === 'recommend' ? '精选推荐' : '最近上新';
@@ -906,6 +1567,7 @@ function listingCount(listing) {
 
 function listingHasMore(listing) {
   if (listing.kind === 'score') return (listing.shown || 60) < listing.items.length;
+  if (listing.kind === 'original') return !!(listing.nextPage && listing.nextPath);
   return !!listing.nextPage;
 }
 
@@ -923,7 +1585,9 @@ function renderListing() {
   const backLabel = listing.kind === 'topic' ? '返回专题'
     : listing.kind === 'tag-list' && state.listingReturn?.route === 'tags' ? '返回全部类型' : '返回首页';
   const tabs = listing.kind === 'rank' ? `<div class="rank-tabs">${rankTabs.map(([id, label]) =>
-    `<button type="button" data-rank-tab="${id}" class="${(listing.rank || 'hot') === id ? 'active' : ''}">${label}</button>`).join('')}</div>` : '';
+    `<button type="button" data-rank-tab="${id}" class="${(listing.rank || 'hot') === id ? 'active' : ''}">${label}</button>`).join('')}</div>`
+    : listing.kind === 'original' && asArray(listing.tabs).length ? `<div class="rank-tabs">${asArray(listing.tabs).map(tab =>
+      `<button type="button" data-original-tab="${esc(tab.path)}" class="${(listing.tab || listing.path) === tab.path ? 'active' : ''}">${esc(tab.title)}</button>`).join('')}</div>` : '';
   const sortButton = listing.kind === 'newest' ? '<button type="button" class="score-sort" data-score-sort="1">按评分排序</button>'
     : listing.kind === 'score' ? '<button type="button" class="score-sort" data-sort-newest="1">按上新时间</button>' : '';
   const visible = listing.kind === 'score' ? listing.items.slice(0, listing.shown || 60) : listing.items;
@@ -942,7 +1606,7 @@ function renderDetail() {
   window.AndroidHost?.setDetailMode?.(true);
   const episodes = asArray(data.episodes);
   content.innerHTML = `<div class="detail-page"><button class="detail-back" type="button" data-back="1">${icon('back')} 返回</button>
-    <div class="detail-art"><img data-cover="${esc(data.cover)}" alt=""></div><div class="detail-copy"><h1>${esc(data.title)}</h1><p>${loading ? '正在获取内容…' : `${esc(data.score)} ${esc(data.episodeLabel)}`}</p><p class="detail-description">${esc(data.description || '')}</p>
+    <div class="detail-art"><img data-cover="${esc(data.cover)}" data-cover-refresh-kind="detail" data-cover-refresh-key="${esc(data.id)}" alt=""></div><div class="detail-copy"><h1>${esc(data.title)}</h1><p>${loading ? '正在获取内容…' : `${esc(data.score)} ${esc(data.episodeLabel)}`}</p><p class="detail-description">${esc(data.description || '')}</p>
     <div class="detail-buttons"><button class="detail-play" type="button" data-play="1" ${loading ? 'disabled' : ''}>${loading ? '正在加载…' : '立即播放'}</button><button class="bookmark-button" type="button" data-bookmark="1" aria-label="${state.bookmarked ? '取消收藏' : '收藏'}" ${loading ? 'disabled' : ''}>${state.bookmarked ? '★' : '☆'}</button></div>
     ${loading ? '<div class="detail-loading" role="status">正在获取选集…</div>' : episodes.length ? `<h2>选集</h2><div class="episode-grid">${episodes.map((item, index) => `<button type="button" data-episode="${item.number}" class="${index === 0 ? 'active' : ''}">${item.number}</button>`).join('')}</div>` : ''}</div></div>`;
   hydrateImages();
@@ -1043,7 +1707,6 @@ function backDestination() {
   if (state.route === 'tags') return state.tagsReturn?.route || 'home';
   if (state.route === 'listing' && state.listing?.kind === 'tag-list') return state.listingReturn?.route || 'home';
   if (state.route === 'listing' && state.listing?.kind === 'topic') return 'topics';
-  if (state.route === 'topics') return 'home';
   return state.route === 'home' ? null : 'home';
 }
 
@@ -1186,7 +1849,16 @@ async function goHome() {
     const firstLoad = !state.home;
     state.home = fresh;
     if (firstLoad || changed) renderHome();
-    else refreshMissingImages([...asArray(fresh.featured), ...asArray(fresh.recommend?.items), ...asArray(fresh.newest?.items)]);
+    else refreshMissingImages([
+      ...asArray(fresh.featured),
+      ...asArray(fresh.homepageOriginal),
+      ...asArray(fresh.homepageRecommend),
+      ...asArray(fresh.recommend?.items),
+      ...asArray(fresh.homepageNewest),
+      ...asArray(fresh.newest?.items),
+      ...asArray(fresh.homepageHot),
+      ...asArray(fresh.rank?.items)
+    ]);
     if (changed) toast('更新成功');
   } catch (error) { if (!state.home && token === routeToken) renderError(error, 'home'); }
 }
@@ -1261,6 +1933,7 @@ async function goTagQuery(query) {
 
 async function openListing(kind) {
   if (kind === 'rank') return openRank('hot');
+  if (kind === 'original') return openOriginal(state.home?.homepageOriginalPath || '');
   if (kind !== 'recommend' && kind !== 'newest') return;
   const token = ++routeToken;
   rememberScreen();
@@ -1390,7 +2063,7 @@ function appendScoreMore() {
   if (grid) {
     grid.insertAdjacentHTML('beforeend', next.map(itemCard).join(''));
     const images = [...grid.querySelectorAll('img[data-cover]')].slice(-next.length);
-    images.forEach((image, index) => index < 8 ? loadCoverInto(image) : observer.observe(image));
+    observeCoverImages(images);
   }
   const count = content.querySelector('.listing-count > span');
   if (count) count.textContent = listingCount(listing);
@@ -1418,6 +2091,80 @@ async function openTopic(slug, title) {  const token = ++routeToken;
     state.listing.refreshing = false;
     renderError(error, 'listing');
   }
+}
+
+function applyOriginalFirstPage(fresh, requestedPath) {
+  const listing = state.listing;
+  listing.items = asArray(fresh.items);
+  listing.total = fresh.total || 0;
+  listing.nextPage = fresh.nextPage || null;
+  listing.nextPath = fresh.nextPath || null;
+  listing.path = fresh.path || requestedPath;
+  listing.pagePath = listing.path;
+  listing.tab = fresh.tab || listing.path;
+  if (asArray(fresh.tabs).length) listing.tabs = asArray(fresh.tabs);
+}
+
+async function loadOriginalFirstPage(path, token) {
+  const refreshing = api('original', { path, page: 1 })
+    .then(data => ({ data }))
+    .catch(error => ({ error }));
+  if (path) {
+    const cached = await api('cached', { key: `original:${path}:1` }).catch(() => null);
+    if (token !== routeToken || state.listing?.kind !== 'original') return;
+    if (cached?.data) {
+      applyOriginalFirstPage(cached.data, path);
+      state.listing.refreshing = true;
+      renderListing();
+    }
+  }
+  try {
+    const result = await refreshing;
+    if (result.error) throw result.error;
+    const fresh = result.data;
+    if (token !== routeToken || state.listing?.kind !== 'original') return;
+    applyOriginalFirstPage(fresh, path);
+    state.listing.refreshing = false;
+    state.listing.error = false;
+    renderListing();
+  } catch (error) {
+    if (token !== routeToken || state.listing?.kind !== 'original') return;
+    state.listing.refreshing = false;
+    if (!state.listing.items.length) renderError(error, 'listing');
+    else { updateListingFooter(); toast('原创列表更新失败，已显示缓存内容', true); }
+  }
+}
+
+async function openOriginal(path = '') {
+  const token = ++routeToken;
+  rememberScreen();
+  listingObserver?.disconnect();
+  setRoute('listing'); state.tab = 'home'; setNav('home');
+  state.listing = {
+    kind: 'original', path, pagePath: path, tab: path, tabs: [], items: [],
+    nextPage: null, nextPath: null, total: 0, refreshing: true, loading: false, error: false
+  };
+  renderListing();
+  loadOriginalFirstPage(path, token);
+}
+
+async function loadOriginalTab(path) {
+  if (!path || state.listing?.kind !== 'original' || state.listing.path === path) return;
+  const token = ++routeToken;
+  listingObserver?.disconnect();
+  const listing = state.listing;
+  listing.path = path;
+  listing.pagePath = path;
+  listing.tab = path;
+  listing.items = [];
+  listing.nextPage = null;
+  listing.nextPath = null;
+  listing.total = 0;
+  listing.refreshing = true;
+  listing.error = false;
+  listing.tabs = asArray(listing.tabs).map(tab => ({ ...tab, active: tab.path === path }));
+  renderListing();
+  loadOriginalFirstPage(path, token);
 }
 
 async function loadRank(kind, token) {
@@ -1460,6 +2207,7 @@ async function loadMoreListing() {
   try {
     const payload = { page: pageNumber };
     if (listing.kind === 'topic') payload.slug = listing.slug;
+    if (listing.kind === 'original') payload.path = listing.nextPath || listing.pagePath;
     const page = await api(listing.kind, payload);
     if (token !== routeToken || state.listing !== listing || state.route !== 'listing') return;
     const known = new Set(listing.items.map(item => String(item.id)));
@@ -1471,11 +2219,17 @@ async function loadMoreListing() {
     });
     listing.items.push(...added);
     listing.nextPage = page.items?.length && page.nextPage > pageNumber ? page.nextPage : null;
+    if (listing.kind === 'original') {
+      listing.pagePath = page.path || payload.path;
+      listing.nextPath = listing.nextPage ? page.nextPath || null : null;
+      if (asArray(page.tabs).length) listing.tabs = asArray(page.tabs);
+      if (page.tab) listing.tab = page.tab;
+    }
     const grid = content.querySelector('.listing-grid');
     if (grid && added.length) {
       grid.insertAdjacentHTML('beforeend', added.map(itemCard).join(''));
       const images = [...grid.querySelectorAll('img[data-cover]')].slice(-added.length);
-      images.forEach((image, index) => index < 8 ? loadCoverInto(image) : observer.observe(image));
+      observeCoverImages(images);
     }
     const count = content.querySelector('.listing-page .listing-count');
     if (count) count.textContent = listingCount(listing);
@@ -1596,7 +2350,7 @@ async function goSearch(query) {
 }
 
 function sourceItem(id) {
-  const candidates = [state.feedItems, state.listing?.items, state.home?.featured, state.home?.homepageRecommend, state.home?.homepageNewest, state.home?.recommend?.items, state.home?.newest?.items, state.category?.items, state.search?.items, state.library?.bookmarks, state.library?.progress].flatMap(asArray);
+  const candidates = [state.feedItems, state.listing?.items, state.home?.featured, state.home?.homepageOriginal, state.home?.homepageRecommend, state.home?.homepageNewest, state.home?.recommend?.items, state.home?.newest?.items, state.category?.items, state.search?.items, state.library?.bookmarks, state.library?.progress].flatMap(asArray);
   return candidates.find(item => item.id === id) || { id, title: `剧集 ${id}` };
 }
 async function goDetail(id, trigger) {
@@ -1744,8 +2498,7 @@ async function loadMoreCategory() {
     const grid = content.querySelector('.category-grid');
     if (grid && added.length) {
       grid.insertAdjacentHTML('beforeend', added.map(itemCard).join(''));
-      [...grid.querySelectorAll('img[data-cover]')].slice(-added.length)
-        .forEach((image, index) => index < 8 ? loadCoverInto(image) : observer.observe(image));
+      observeCoverImages([...grid.querySelectorAll('img[data-cover]')].slice(-added.length));
     }
     const count = content.querySelector('.category-count');
     if (count) count.textContent = `已显示 ${category.items.length} 部`;
@@ -1882,7 +2635,8 @@ function tapDock(button) {
     if (!alreadyNavigated) navigateDock(tab);
     return;
   }
-  const route = tab === 'home' ? 'home' : tab === 'library' ? 'library' : tab === 'settings' ? 'settings' : tab === 'topics' ? 'topics' : 'category';
+  const route = tab === 'home' ? 'home' : tab === 'library' ? 'library' : tab === 'feed' ? 'feed'
+    : tab === 'settings' ? 'settings' : tab === 'topics' ? 'topics' : 'category';
   const navigated = (tab === 'settings' || tab === 'topics') ? state.route !== route : state.route !== route || state.tab !== tab;
   lastDockTap = { tab, at: now, navigated };
   if (navigated) navigateDock(tab);
@@ -2006,6 +2760,8 @@ document.addEventListener('click', async event => {
     }
     return;
   }
+  const originalTab = event.target.closest('[data-original-tab]');
+  if (originalTab) { loadOriginalTab(originalTab.dataset.originalTab); return; }
   const more = event.target.closest('[data-more]');
   if (more) { openListing(more.dataset.more); return; }
   if (event.target.closest('[data-retry-listing]')) { state.listing.error = false; loadMoreListing(); return; }
@@ -2019,6 +2775,7 @@ document.addEventListener('click', async event => {
       const listing = state.listing || {};
       if (listing.kind === 'topic') openTopic(listing.slug, listing.title);
       else if (listing.kind === 'rank') openRank(listing.rank || 'hot');
+      else if (listing.kind === 'original') openOriginal(listing.path);
       else if (listing.kind === 'score') openScoreBoard();
       else openListing(listing.kind);
     }

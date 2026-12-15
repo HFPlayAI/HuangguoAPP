@@ -141,7 +141,10 @@ public class HotUpdateTest {
         assertTrue(HotUpdateManager.trusted(Uri.parse(HotUpdateManager.UI_URL)));
         assertFalse(HotUpdateManager.trusted(Uri.parse("https://evil.example/assets/app.html")));
         assertFalse(HotUpdateManager.trusted(Uri.parse("https://appassets.androidplatform.net:444/assets/app.html")));
-        assertTrue(manager.resource(session, "app.html").getResponseHeaders().get("Content-Security-Policy").contains("frame-src 'none'"));
+        String policy = manager.resource(session, "app.html").getResponseHeaders().get("Content-Security-Policy");
+        assertTrue(policy.contains("frame-src 'none'"));
+        assertTrue(policy.contains("img-src 'self' data: blob: https:"));
+        assertTrue(policy.contains("connect-src 'self' https://*.hfdqcn.cn"));
     }
 
     @Test public void themeOnlyUpdatePreservesLastVerifiedUi() throws Exception {
